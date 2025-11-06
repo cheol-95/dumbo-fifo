@@ -4,6 +4,7 @@ import {
   ReceiveMessageCommand,
   DeleteMessageCommand,
   Message,
+  ChangeMessageVisibilityCommand,
 } from "@aws-sdk/client-sqs";
 import { pathToFileURL } from "url";
 import { createInterface } from "readline/promises";
@@ -42,7 +43,28 @@ async function processAndDelete(
     await handler(payload, msg);
   } catch (err) {
     console.error("핸들러 로직 중 오류", err);
-    return; // 삭제하지 않고 가시성 타임아웃 만료 후 재시도하도록 둡니다.
+
+    // 재시도 지연 로직: 1번째 3s, 2번째 6s, 3번째 이상 9s
+    if (msg.ReceiptHandle) {
+      const receiveCntStr = msg.Attributes?.ApproximateReceiveCount ?? "1";
+      const receiveCnt = Number(receiveCntStr);
+      const delaySec = receiveCnt === 1 ? 5 : receiveCnt * 3; // 1→5, 2→6, 3+→9
+      // 5 -> 6 -> 9 -> 12 -> 15 -> 18
+      try {
+        await sqs.send(
+          new ChangeMessageVisibilityCommand({
+            QueueUrl: QUEUE_URL,
+            ReceiptHandle: msg.ReceiptHandle,
+            VisibilityTimeout: delaySec,
+          })
+        );
+        console.log(`재시도 지연 설정: ${delaySec}s (시도 ${receiveCnt}회차)`);
+      } catch (visErr) {
+        console.error("ChangeMessageVisibility 실패", visErr);
+      }
+    }
+
+    return; // 삭제하지 않고 재시도하도록 둡니다.
   }
 
   // 처리가 성공적으로 끝나면 메시지를 삭제합니다.
@@ -62,7 +84,12 @@ async function processAndDelete(
  * @param raw 수신된 메시지의 원본 객체
  */
 async function interactiveHandler(payload: Record<string, unknown>, raw: Message) {
-  console.log("\n수신 메시지:", payload);
+  const timeKR = new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(new Date());
+  console.log(`\n[${timeKR}] 수신 메시지:`, payload);
   console.log("메타데이터 → MessageId:%s | GroupId:%s | DedupId:%s", raw.MessageId, raw.Attributes?.MessageGroupId, raw.Attributes?.MessageDeduplicationId);
   const rl = createInterface({ input, output });
   let answer: string;
@@ -90,7 +117,8 @@ export async function pollQueue(handler = interactiveHandler): Promise<never> {
           QueueUrl: QUEUE_URL,
           MaxNumberOfMessages: 1,
           WaitTimeSeconds: 20, // Long polling
-          VisibilityTimeout: 10, // 메시지 처리 시간을 고려하여 조정하세요.
+          VisibilityTimeout: 5,
+          AttributeNames: ["All"], // ApproximateReceiveCount 읽기 위해
         })
       );
 
